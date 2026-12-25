@@ -1,0 +1,100 @@
+"""Unit tests for Windows API tool modules (with mocked OS backends)."""
+
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+from jarvis.config import SafetyMode
+from jarvis.memory.store import MemoryStore
+from jarvis.safety.gate import SafetyGate
+from jarvis.tools import register_all_tools
+from jarvis.tools.registry import ToolRegistry
+from jarvis.tools import win_audio, win_files_shell, win_power_desktop, win_uia, win_windows
+
+
+class TestWindowsTools(unittest.TestCase):
+    def test_register_all_tools_registers_expected_count(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            registry = ToolRegistry(SafetyGate(mode=SafetyMode.MODERATE))
+            register_all_tools(registry, memory_store=MemoryStore(Path(tmp) / "test.db"))
+            names = {s["name"] for s in registry.schemas()}
+            self.assertEqual(len(names), 39)
+            self.assertIn("open_url", names)
+            self.assertIn("list_windows", names)
+            self.assertIn("set_volume", names)
+            self.assertIn("set_app_volume", names)
+            self.assertIn("get_system_status", names)
+            self.assertIn("inspect_active_ui", names)
+            self.assertIn("run_powershell", names)
+            self.assertIn("capture_screen", names)
+            self.assertIn("toggle_dark_mode", names)
+            self.assertIn("virtual_desktop", names)
+            self.assertIn("remember_fact", names)
+            self.assertIn("run_routine", names)
+
+    def test_audio_set_volume_clamps_range(self) -> None:
+        mock_vol = MagicMock()
+        with patch.object(win_audio, "_get_endpoint_volume", return_value=mock_vol):
+            res_high = win_audio.set_volume(150)
+            res_low = win_audio.set_volume(-10)
+
+        self.assertEqual(res_high, {"ok": True, "volume": 100})
+        self.assertEqual(res_low, {"ok": True, "volume": 0})
+        mock_vol.SetMasterVolumeLevelScalar.assert_any_call(1.0, None)
+        mock_vol.SetMasterVolumeLevelScalar.assert_any_call(0.0, None)
+
+    def test_media_control_invalid_action(self) -> None:
+        res = win_audio.media_control("rewind_fast")
+        self.assertFalse(res["ok"])
+
+    def test_virtual_desktop_invalid_action(self) -> None:
+        res = win_power_desktop.virtual_desktop("teleport")
+        self.assertFalse(res["ok"])
+
+    def test_set_app_volume_matches_session(self) -> None:
+        fake_session = MagicMock()
+        fake_session.Process.name.return_value = "Spotify.exe"
+        with patch.object(win_audio, "_get_audio_sessions", return_value=[fake_session]):
+            res = win_audio.set_app_volume("spotify", 45)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["volume"], 45)
+        fake_session.SimpleAudioVolume.SetMasterVolume.assert_called_once_with(0.45, None)
+
+    def test_press_hotkey_rejects_unknown_key(self) -> None:
+        res = win_uia.press_hotkey(["ctrl", "unknown_key_xyz"])
+        self.assertFalse(res["ok"])
+
+    def test_mouse_click_rejects_unknown_button(self) -> None:
+        res = win_uia.mouse_click(100, 100, button="middle")
+        self.assertFalse(res["ok"])
+
+    def test_vk_map_includes_function_and_apps_keys(self) -> None:
+        self.assertIn("f10", win_uia.VK_MAP)
+        self.assertIn("apps", win_uia.VK_MAP)
+
+    def test_open_url_prepends_https_and_calls_webbrowser(self) -> None:
+        with patch.object(win_windows.webbrowser, "open", return_value=True) as mock_open:
+            res = win_windows.open_url("youtube.com")
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["opened_url"], "https://youtube.com")
+        mock_open.assert_called_once_with("https://youtube.com", new=2)
+
+    def test_search_and_move_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            sample = base / "hello.txt"
+            sample.write_text("jarvis test", encoding="utf-8")
+
+            found = win_files_shell.search_files(str(base), "*.txt")
+            self.assertTrue(found["ok"])
+            self.assertEqual(found["count"], 1)
+
+            dest = base / "sub" / "hello_moved.txt"
+            moved = win_files_shell.move_or_organize_file(str(sample), str(dest))
+            self.assertTrue(moved["ok"])
+            self.assertTrue(dest.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
