@@ -17,7 +17,7 @@ class TestWindowsTools(unittest.TestCase):
     def test_register_all_tools_registers_expected_count(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             registry = ToolRegistry(SafetyGate(mode=SafetyMode.MODERATE))
-            register_all_tools(registry, memory_store=MemoryStore(Path(tmp) / "test.db"))
+            register_all_tools(registry, memory_store=MemoryStore(Path(tmp) / "memory.json"))
             names = {s["name"] for s in registry.schemas()}
             self.assertEqual(len(names), 39)
             self.assertIn("open_url", names)

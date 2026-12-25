@@ -121,10 +121,16 @@ class TestRegistryAndBrain(unittest.TestCase):
                 _FakeResponse(function_calls=[], text="Battery is at 85%."),
             ]
         )
-        brain = GeminiBrain(api_key="test-key", client=fake_client)
+        logged: list[tuple[str, str]] = []
+        brain = GeminiBrain(
+            api_key="test-key",
+            client=fake_client,
+            on_turn=lambda q, r: logged.append((q, r.text)),
+        )
         turn = brain.chat("How is my battery?", registry.schemas(), registry.execute)
 
         self.assertEqual(turn.text, "Battery is at 85%.")
+        self.assertEqual(logged, [("How is my battery?", "Battery is at 85%.")])
         self.assertEqual(len(turn.tool_calls), 1)
         self.assertEqual(turn.tool_calls[0].name, "get_battery")
         self.assertEqual(turn.tool_calls[0].result, {"ok": True, "percent": 85})

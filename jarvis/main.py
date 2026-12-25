@@ -35,6 +35,16 @@ def build_runtime(settings: Settings) -> tuple[GeminiBrain, ToolRegistry]:
         api_key=settings.gemini_api_key,
         model=settings.gemini_model,
         system_prompt=sys_prompt,
+        on_turn=lambda prompt, turn: memory.log_interaction(
+            user_input=prompt,
+            assistant_reply=turn.text,
+            system_prompt=sys_prompt,
+            model=settings.gemini_model,
+            tool_calls=[
+                {"name": tc.name, "arguments": tc.arguments, "result": tc.result}
+                for tc in turn.tool_calls
+            ],
+        ),
     )
     return brain, registry
 

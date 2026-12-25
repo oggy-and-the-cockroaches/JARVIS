@@ -1,1 +1,1 @@
-"""Persistent SQLite memory and routine storage."""
+"""Persistent JSON memory and routine storage."""

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import time
-from typing import Any
+from typing import Any, Callable
 
 from jarvis.brain.base import BrainProvider, BrainTurnResult, ToolCallRecord, ToolExecutor
 
@@ -31,12 +31,14 @@ class GeminiBrain(BrainProvider):
         system_prompt: str = DEFAULT_SYSTEM_PROMPT,
         client: Any | None = None,
         max_tool_rounds: int | None = None,
+        on_turn: Callable[[str, BrainTurnResult], None] | None = None,
     ) -> None:
         if not api_key and client is None:
             raise ValueError("GEMINI_API_KEY is required to initialize GeminiBrain.")
         self.model = model
         self.system_prompt = system_prompt
         self.max_tool_rounds = max_tool_rounds
+        self.on_turn = on_turn
         self._history: list[dict[str, Any]] = []
         if client is not None:
             self._client = client
@@ -118,7 +120,13 @@ class GeminiBrain(BrainProvider):
                 if not reply_text:
                     reply_text = "Done."
                 self._history.append({"role": "model", "parts": [{"text": reply_text}]})
-                return BrainTurnResult(text=reply_text, tool_calls=recorded_calls)
+                turn_result = BrainTurnResult(text=reply_text, tool_calls=recorded_calls)
+                if self.on_turn is not None:
+                    try:
+                        self.on_turn(user_input, turn_result)
+                    except Exception:
+                        pass
+                return turn_result
 
             # Preserve the original model Content (including thought_signature on function_call parts)
             candidates = getattr(response, "candidates", None)
