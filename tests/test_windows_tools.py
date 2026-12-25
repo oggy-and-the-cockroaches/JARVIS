@@ -10,7 +10,7 @@ from jarvis.memory.store import MemoryStore
 from jarvis.safety.gate import SafetyGate
 from jarvis.tools import register_all_tools
 from jarvis.tools.registry import ToolRegistry
-from jarvis.tools import win_audio, win_files_shell, win_power_desktop, win_uia, win_windows
+from jarvis.tools import win_audio, win_files_shell, win_power_desktop, win_uia, win_vision, win_windows
 
 
 class TestWindowsTools(unittest.TestCase):
@@ -19,7 +19,10 @@ class TestWindowsTools(unittest.TestCase):
             registry = ToolRegistry(SafetyGate(mode=SafetyMode.MODERATE))
             register_all_tools(registry, memory_store=MemoryStore(Path(tmp) / "memory.json"))
             names = {s["name"] for s in registry.schemas()}
-            self.assertEqual(len(names), 39)
+            self.assertEqual(len(names), 42)
+            self.assertIn("mouse_move", names)
+            self.assertIn("mouse_scroll", names)
+            self.assertIn("mouse_drag", names)
             self.assertIn("open_url", names)
             self.assertIn("list_windows", names)
             self.assertIn("set_volume", names)
@@ -66,8 +69,46 @@ class TestWindowsTools(unittest.TestCase):
         self.assertFalse(res["ok"])
 
     def test_mouse_click_rejects_unknown_button(self) -> None:
-        res = win_uia.mouse_click(100, 100, button="middle")
+        res = win_uia.mouse_click(100, 100, button="invalid")
         self.assertFalse(res["ok"])
+
+    def test_mouse_click_maps_screenshot_coordinates(self) -> None:
+        with patch.object(
+            win_vision,
+            "_LAST_CAPTURE",
+            {
+                "origin_x": 100,
+                "origin_y": 50,
+                "scale_x": 1.5,
+                "scale_y": 1.5,
+            },
+        ), patch.object(win_uia, "_move_cursor_physical") as mock_move, patch.object(
+            win_uia, "_send_mouse_flags"
+        ) as mock_send:
+            res = win_uia.mouse_click(200, 100, button="middle", coordinate_space="screenshot")
+
+        self.assertTrue(res["ok"])
+        self.assertEqual((res["x"], res["y"]), (400, 200))
+        mock_move.assert_called_once_with(400, 200)
+        self.assertEqual(mock_send.call_count, 2)
+
+    def test_mouse_scroll_and_drag(self) -> None:
+        res_bad = win_uia.mouse_scroll(3, direction="diagonal")
+        self.assertFalse(res_bad["ok"])
+
+        with patch.object(win_uia, "_move_cursor_physical"), patch.object(
+            win_uia, "_send_mouse_flags"
+        ) as mock_send:
+            res_scroll = win_uia.mouse_scroll(2, direction="down")
+            self.assertTrue(res_scroll["ok"])
+            self.assertEqual(mock_send.call_count, 2)
+
+        with patch.object(win_uia, "_move_cursor_physical"), patch.object(
+            win_uia, "_send_mouse_flags"
+        ) as mock_send, patch("jarvis.tools.win_uia.ctypes.windll.user32.SetCursorPos"):
+            res_drag = win_uia.mouse_drag(10, 10, 50, 50, duration_ms=60)
+            self.assertTrue(res_drag["ok"])
+            self.assertEqual(mock_send.call_count, 2)
 
     def test_vk_map_includes_function_and_apps_keys(self) -> None:
         self.assertIn("f10", win_uia.VK_MAP)

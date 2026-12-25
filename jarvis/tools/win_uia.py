@@ -1,12 +1,85 @@
-"""Windows UI Automation (UIAutomationCore) & SendInput keyboard tools."""
+"""Windows UI Automation (UIAutomationCore) & SendInput keyboard/mouse tools."""
 
 from __future__ import annotations
 
 import ctypes
+import ctypes.wintypes
+import time
 from typing import Any
 
 from jarvis.safety.gate import RiskLevel
 from jarvis.tools.registry import ToolRegistry
+from jarvis.tools.win_vision import ensure_dpi_aware, map_capture_point
+
+INPUT_MOUSE = 0
+MOUSEEVENTF_MOVE = 0x0001
+MOUSEEVENTF_LEFTDOWN = 0x0002
+MOUSEEVENTF_LEFTUP = 0x0004
+MOUSEEVENTF_RIGHTDOWN = 0x0008
+MOUSEEVENTF_RIGHTUP = 0x0010
+MOUSEEVENTF_MIDDLEDOWN = 0x0020
+MOUSEEVENTF_MIDDLEUP = 0x0040
+MOUSEEVENTF_WHEEL = 0x0800
+MOUSEEVENTF_HWHEEL = 0x01000
+WHEEL_DELTA = 120
+
+
+class _MOUSEINPUT(ctypes.Structure):
+    _fields_ = [
+        ("dx", ctypes.wintypes.LONG),
+        ("dy", ctypes.wintypes.LONG),
+        ("mouseData", ctypes.wintypes.DWORD),
+        ("dwFlags", ctypes.wintypes.DWORD),
+        ("time", ctypes.wintypes.DWORD),
+        ("dwExtraInfo", ctypes.POINTER(ctypes.c_ulong)),
+    ]
+
+
+class _INPUT_UNION(ctypes.Union):
+    _fields_ = [("mi", _MOUSEINPUT)]
+
+
+class _INPUT(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.wintypes.DWORD),
+        ("union", _INPUT_UNION),
+    ]
+
+
+def _send_mouse_flags(flags: int, mouse_data: int = 0) -> None:
+    """Dispatch a Win32 SendInput mouse event."""
+    inp = _INPUT(
+        type=INPUT_MOUSE,
+        union=_INPUT_UNION(
+            mi=_MOUSEINPUT(
+                dx=0,
+                dy=0,
+                mouseData=ctypes.wintypes.DWORD(mouse_data).value,
+                dwFlags=flags,
+                time=0,
+                dwExtraInfo=None,
+            )
+        ),
+    )
+    ctypes.windll.user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_INPUT))
+
+
+def _resolve_coords(x: int, y: int, coordinate_space: str) -> tuple[int, int] | None:
+    """Resolve coordinates in either 'screen' or 'screenshot' space."""
+    space = coordinate_space.strip().lower()
+    if space == "screen":
+        return int(x), int(y)
+    if space == "screenshot":
+        return map_capture_point(x, y)
+    return None
+
+
+def _move_cursor_physical(x: int, y: int) -> None:
+    """Move cursor to physical screen coordinates with DPI awareness enabled."""
+    ensure_dpi_aware()
+    ctypes.windll.user32.SetCursorPos(int(x), int(y))
+    time.sleep(0.02)
+
 
 VK_MAP: dict[str, int] = {
     "ctrl": 0x11,
@@ -114,24 +187,131 @@ def press_hotkey(keys: list[str]) -> dict[str, Any]:
     return {"ok": True, "keys": keys}
 
 
-def mouse_click(x: int, y: int, button: str = "left", double_click: bool = False) -> dict[str, Any]:
-    """Move the cursor to (x, y) screen coordinates and perform a left or right click."""
+_BUTTON_FLAGS: dict[str, tuple[int, int]] = {
+    "left": (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+    "right": (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+    "middle": (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+}
+
+
+def mouse_move(
+    x: int,
+    y: int,
+    coordinate_space: str = "screen",
+) -> dict[str, Any]:
+    """Move the cursor to (x, y) coordinates."""
+    resolved = _resolve_coords(x, y, coordinate_space)
+    if resolved is None:
+        return {"ok": False, "error": f"Unsupported coordinate_space: '{coordinate_space}'"}
+    px, py = resolved
+    _move_cursor_physical(px, py)
+    return {"ok": True, "x": px, "y": py}
+
+
+def mouse_click(
+    x: int,
+    y: int,
+    button: str = "left",
+    double_click: bool = False,
+    coordinate_space: str = "screen",
+) -> dict[str, Any]:
+    """Move the cursor to (x, y) and perform a left, right, or middle click."""
     btn = button.strip().lower()
-    if btn not in {"left", "right"}:
+    flags = _BUTTON_FLAGS.get(btn)
+    if flags is None:
         return {"ok": False, "error": f"Unsupported mouse button: '{button}'"}
 
-    user32 = ctypes.windll.user32
-    user32.SetCursorPos(int(x), int(y))
-    down_flag, up_flag = (0x0002, 0x0004) if btn == "left" else (0x0008, 0x0010)
+    resolved = _resolve_coords(x, y, coordinate_space)
+    if resolved is None:
+        return {"ok": False, "error": f"Unsupported coordinate_space: '{coordinate_space}'"}
+
+    px, py = resolved
+    _move_cursor_physical(px, py)
+    down_flag, up_flag = flags
     clicks = 2 if double_click else 1
-    for _ in range(clicks):
-        user32.mouse_event(down_flag, 0, 0, 0, 0)
-        user32.mouse_event(up_flag, 0, 0, 0, 0)
-    return {"ok": True, "x": int(x), "y": int(y), "button": btn, "double_click": double_click}
+    for idx in range(clicks):
+        _send_mouse_flags(down_flag)
+        time.sleep(0.01)
+        _send_mouse_flags(up_flag)
+        if idx + 1 < clicks:
+            time.sleep(0.05)
+    return {"ok": True, "x": px, "y": py, "button": btn, "double_click": double_click}
+
+
+def mouse_scroll(
+    clicks: int = 3,
+    direction: str = "down",
+    x: int | None = None,
+    y: int | None = None,
+    coordinate_space: str = "screen",
+) -> dict[str, Any]:
+    """Scroll the mouse wheel up, down, left, or right (optionally at (x, y))."""
+    dir_norm = direction.strip().lower()
+    if dir_norm not in {"up", "down", "left", "right"}:
+        return {"ok": False, "error": f"Unsupported scroll direction: '{direction}'"}
+
+    if x is not None and y is not None:
+        resolved = _resolve_coords(x, y, coordinate_space)
+        if resolved is None:
+            return {"ok": False, "error": f"Unsupported coordinate_space: '{coordinate_space}'"}
+        _move_cursor_physical(resolved[0], resolved[1])
+
+    steps = max(1, abs(int(clicks)))
+    if dir_norm in {"up", "down"}:
+        delta = WHEEL_DELTA if dir_norm == "up" else -WHEEL_DELTA
+        flag = MOUSEEVENTF_WHEEL
+    else:
+        delta = WHEEL_DELTA if dir_norm == "right" else -WHEEL_DELTA
+        flag = MOUSEEVENTF_HWHEEL
+
+    for _ in range(steps):
+        _send_mouse_flags(flag, mouse_data=delta)
+        time.sleep(0.01)
+    return {"ok": True, "direction": dir_norm, "clicks": steps}
+
+
+def mouse_drag(
+    start_x: int,
+    start_y: int,
+    end_x: int,
+    end_y: int,
+    button: str = "left",
+    duration_ms: int = 250,
+    coordinate_space: str = "screen",
+) -> dict[str, Any]:
+    """Press and drag the mouse from (start_x, start_y) to (end_x, end_y)."""
+    btn = button.strip().lower()
+    flags = _BUTTON_FLAGS.get(btn)
+    if flags is None:
+        return {"ok": False, "error": f"Unsupported mouse button: '{button}'"}
+
+    start_pt = _resolve_coords(start_x, start_y, coordinate_space)
+    end_pt = _resolve_coords(end_x, end_y, coordinate_space)
+    if start_pt is None or end_pt is None:
+        return {"ok": False, "error": f"Unsupported coordinate_space: '{coordinate_space}'"}
+
+    sx, sy = start_pt
+    ex, ey = end_pt
+    down_flag, up_flag = flags
+
+    _move_cursor_physical(sx, sy)
+    _send_mouse_flags(down_flag)
+    time.sleep(0.02)
+
+    steps = max(5, min(40, int(duration_ms) // 15))
+    step_delay = max(0.005, (max(50, int(duration_ms)) / 1000.0) / steps)
+    for i in range(1, steps + 1):
+        nx = int(round(sx + (ex - sx) * (i / steps)))
+        ny = int(round(sy + (ey - sy) * (i / steps)))
+        ctypes.windll.user32.SetCursorPos(nx, ny)
+        time.sleep(step_delay)
+
+    _send_mouse_flags(up_flag)
+    return {"ok": True, "start": [sx, sy], "end": [ex, ey], "button": btn}
 
 
 def register_uia_tools(registry: ToolRegistry) -> None:
-    """Register UI Automation and keyboard input tools."""
+    """Register UI Automation, keyboard, and mouse input tools."""
     registry.register(
         name="inspect_active_ui",
         description="Inspect interactive UI elements (buttons, menus, text fields) in the active window.",
@@ -179,18 +359,69 @@ def register_uia_tools(registry: ToolRegistry) -> None:
         handler=press_hotkey,
     )
     registry.register(
-        name="mouse_click",
-        description="Move cursor to screen (x, y) coordinates and left-click or right-click.",
+        name="mouse_move",
+        description="Move the mouse cursor to (x, y). Use coordinate_space='screenshot' when coordinates come from capture_screen.",
         parameters={
             "type": "object",
             "properties": {
                 "x": {"type": "integer"},
                 "y": {"type": "integer"},
-                "button": {"type": "string", "enum": ["left", "right"]},
+                "coordinate_space": {"type": "string", "enum": ["screen", "screenshot"]},
+            },
+            "required": ["x", "y"],
+        },
+        risk=RiskLevel.MODERATE,
+        handler=mouse_move,
+    )
+    registry.register(
+        name="mouse_click",
+        description="Move cursor to (x, y) and left-, right-, or middle-click. Use coordinate_space='screenshot' when coordinates come from capture_screen.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "x": {"type": "integer"},
+                "y": {"type": "integer"},
+                "button": {"type": "string", "enum": ["left", "right", "middle"]},
                 "double_click": {"type": "boolean"},
+                "coordinate_space": {"type": "string", "enum": ["screen", "screenshot"]},
             },
             "required": ["x", "y"],
         },
         risk=RiskLevel.DESTRUCTIVE,
         handler=mouse_click,
+    )
+    registry.register(
+        name="mouse_scroll",
+        description="Scroll the mouse wheel up, down, left, or right (optionally at x, y).",
+        parameters={
+            "type": "object",
+            "properties": {
+                "clicks": {"type": "integer", "minimum": 1, "maximum": 50},
+                "direction": {"type": "string", "enum": ["up", "down", "left", "right"]},
+                "x": {"type": "integer"},
+                "y": {"type": "integer"},
+                "coordinate_space": {"type": "string", "enum": ["screen", "screenshot"]},
+            },
+        },
+        risk=RiskLevel.MODERATE,
+        handler=mouse_scroll,
+    )
+    registry.register(
+        name="mouse_drag",
+        description="Click and drag from (start_x, start_y) to (end_x, end_y). Use coordinate_space='screenshot' for capture_screen coords.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "start_x": {"type": "integer"},
+                "start_y": {"type": "integer"},
+                "end_x": {"type": "integer"},
+                "end_y": {"type": "integer"},
+                "button": {"type": "string", "enum": ["left", "right", "middle"]},
+                "duration_ms": {"type": "integer", "minimum": 50, "maximum": 3000},
+                "coordinate_space": {"type": "string", "enum": ["screen", "screenshot"]},
+            },
+            "required": ["start_x", "start_y", "end_x", "end_y"],
+        },
+        risk=RiskLevel.DESTRUCTIVE,
+        handler=mouse_drag,
     )
